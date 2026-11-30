@@ -82,7 +82,7 @@ image base `0x400000`（PE32，`cmvs32[ver.3.80]`，`ps3[ver.1.00]`）。
 - **编码**：必须按**原图的位深**输出。把 32 位数据放到原本 24 位的位置，会多写一个通道块，引擎按 24 位解析就通道错位——症状是画面偏色或出现竖条。反之亦然。
 - **编码器的接口约定**：输入恒为 4 字节/像素的 RGBA，输出通道数由 `bpp` 决定（24 时丢弃 alpha）。这样调用方不必关心位深差异，转换只发生在编码器内部。
 
-> 踩过的坑：早期编码器写死 32 位，`script/build_images.py` 又额外校验「原图必须 32bpp」，导致 24 位原图对应的汉化图被整批跳过（本作 5 张 `ev_etc06a~e`）。筛选条件应该只校「尺寸匹配」，位深由编码器按原图决定。
+> `script/build_images.py` 的筛选条件只校「尺寸匹配」，位深交给编码器按原图决定。
 
 ## 4. 文本渲染：唯一的硬阻碍
 
@@ -98,20 +98,86 @@ image base `0x400000`（PE32，`cmvs32[ver.3.80]`，`ps3[ver.1.00]`）。
 
 **没有任何配置项或脚本命令能改变 charset**（`FONT_SHIFT_JIS` 只区分 0/非 0；`sub_419D70` 那个可被脚本命令 `sub_486C40` 切换的标志是「双字节排版模式」，与 charset 无关）。所以中文渲染**必须改代码**。
 
-## 5. 生效通路：改 `mog3x32.dll`（不改 exe）
+## 5. 生效通路：改 `cmvs32.exe`
 
-中文所需的三处改动（charset、双字节判定、标点禁则）全在 `cmvs32.exe` 里，靠往 `data/` 放文件解决不了。改 exe 就失去 Steam 直启，所以只能进程内注入——而注入需要改一个被静态导入的 DLL。
+中文所需的三处改动（charset、双字节判定、标点禁则）全在 `cmvs32.exe` 里，靠往 `data/` 放文件解决不了。
 
-- `mog3x32.dll`（321 KB，PE32，仅依赖 KERNEL32）是 Purple 的 OGG/MOG 音频封装库，导出 19 个符号（`MOG_Init/InputFile/GetPcmFormat/GetProcessFrame/Replay…`）。exe 的导入表**静态**引用它，且它在游戏目录 → Windows 与 Wine 都优先从 exe 目录加载。这是唯一同时满足「静态导入」与「两平台都从 exe 目录加载」的文件。
-- 做法：**在原生 DLL 上追加代码**，原有的节、导出表、19 个导出的实现全部原地保留，只加一个新节放引导代码（`DllMain` 里开线程等 `gdi32` 就绪，再 `LoadLibrary` 补丁本体）。
-- 为什么不采用「替换 + 转发」：那需要把原文件改名成 `.orig`、再让代理转发 19 个导出。多一个文件、多一层 `jmp`，且把 `.orig` 变成必需依赖（缺了就没音频）。直接追加没有这些代价，原生代码也根本没被改过。
-- 好处：Steam 直接启动 `cmvs32.exe`（时长统计/云存档/成就正常）；无启动器 exe；字体免安装（`AddFontResourceEx(..., FR_PRIVATE, 0)`，只对本进程可见，`EnumFontFamiliesExA` 可枚举到）；恢复原生状态 = Steam 验证游戏完整性。
-- 构建：`<m2w64>/bin` 的 `x86_64-w64-mingw32-gcc` 5.3.0 可用 `-m32` 出 `pe-i386`，再用 `ld -m i386pe --dll` 链接；不依赖 CRT/导入库（自行解 PEB 取 kernel32/gdi32 导出）。
+**改 exe 不影响 Steam。** 本作与 Steam 的接面只有两处，都与 exe 无关：
 
-### 标题栏（`SetWindowTextA` 钩子）
+- exe 里**没有任何 Steam 相关导入**：`steam_api*.dll`、`SteamAPI_*`、`.bind` 节、`steam_appid.txt` 全部不存在（`pefile` 导入表 14 个 DLL，`strings` 扫 `steam` 零命中）。本作没有成就接口。
+- 云存档的键是 **appid + 相对路径**（`userdata/<uid>/2741260/remotecache.vdf` 里是 `save/save000.dat` 这类条目），与 exe 文件名/内容无关；时长由 Steam 对「它拉起的进程」计时。
+
+另外 exe **本来就没有有效签名**：`DataDirectory[4]` = `0x101400` / 7520 字节，而 `0x101400` 落在 `.rsrc` raw 尾部（内容是 XML manifest），真正的 `WIN_CERTIFICATE` 头在 `0x101600`。所以 `Get-AuthenticodeSignature` 现在报 `NotSigned`，改字节不会把「可信」变成「不可信」。
+
+### 5.1 为什么是构建期静态改写
+
+这个 exe 的三个性质让它适合静态改写：
+
+- **固定基址**：无 `.reloc`、`DllCharacteristics = 0x8100`（不含 `DYNAMIC_BASE`）、`LoadConfig.GuardFlags = 0`、无 SEH 表 ⇒ 代码位置完全确定，链接期算好的绝对地址运行期不用重定位。
+- **所有改动都是等长替换**：立即数字节、`imm32` 低 2 字节、`74 07`→`90 90`、`lea`(6 B)→`mov imm32`+`nop`(6 B)。所以 `.text` 长度、全部相对地址、节表布局都不动。
+- **入口可以自己占**：`AddressOfEntryPoint` 指向新节，做完事再尾跳原生入口（`0x4AA19E`），CRT 初始化照旧。
+
+因此运行期没有任何代码在改 exe：闸门全在构建期（整文件 SHA-256 + 59 处逐点断言），「一半中文一半乱码」在构建阶段就不可能产出。
+
+代价：要再分发 1 MB 的主程序。仓库里不放 exe，发布包的 exe 由 `script/build_exe.py` 从玩家自己的副本产出。
+
+### 5.2 全部补丁点（59 处，`script/build_exe.py`）
+
+| 类 | 处数 | 打法 |
+|---|---|---|
+| 双字节判定 `0x9F→0xFE` | 9 | 立即数字节 `0x4182F9 0x419D39 0x41A04B 0x41A089 0x41A0D6 0x41A146 0x41A1B9 0x41A2CB 0x41A3A9` |
+| 标点禁则 | **36**（9 组 ×4） | `mov r32,imm32` 改 imm 低 2 字节：`8141→A1A2`、`8142→A1A3`、`8176→A1B9`、`8178→A1BB` |
+| `CreateFontA` charset | 4 | `74 07 68 80 00 00 00` → `90 90 68 86 00 00 00` |
+| 字体列表 charset | 2 | `80 E1 80` → `B1 86 90`（`and cl,80h` → `mov cl,86h`）；`24 80` → `B0 86` |
+| 默认字体串 | 5 | 见 §11.2 |
+| 标题前缀 | 2 | `lea r32,[reg+120h]`（6 B）→ `mov r32,imm32` + `nop`，指向新节 GBK 串 |
+| 标题分隔符 | 1 | `0x4D1DB4` 的 `81 40` → `A1 A1` |
+
+两处打法上的约束：
+
+- **charset：`74 07` 取 `90 90`（两个 nop），不能取 `EB 07`**。原形态是
+
+  ```asm
+  74 07        jz   +7          ; 配置为 0 时跳去 push 0
+  68 80 00 00 00  push 80h
+  ...
+  6A 00        push 0           ; ← jz 的目标
+  ```
+
+  `EB 07` 是「无条件跳到 jz 的目标」，即跳进 `push 0` 分支拿到 charset 0，中文字形全丢；
+  `90 90` 是把条件跳转抹平，恒走 `push 80h` 分支，再把立即数 `0x80` 换成 `0x86`。
+
+- **完整性判定用全段扫描，不能按函数遍历**。`script/scan_patches.py` 直接在 `.text` 上按机器码特征找点，
+  不依赖 IDA 的函数识别。这个 exe 里存在 IDA 未识别为函数的代码块（如 `0x464850`：有 3 处 xref、
+  内部调 `GetDC`/`memset`/`sub_462AD0`，是活代码，但 `get_func` 返回空），按函数遍历会整块跳过。
+
+### 5.3 `.cnpt` 节：运行期只剩字体注册
+
+补丁点全部静态写死于构建期后，运行期唯一必须做的事是**注册随包字体**：exe 的 GDI32 只导入 20 个函数，**没有 `AddFontResource*`**，引擎自己也从不扫描字体文件——它只枚举 GDI 当前可见的字体。所以 `FR_PRIVATE` 私有注册是唯一手段（不写系统字体目录，卸载即消失）。
+
+实现（`exe/section.c`，占据 `AddressOfEntryPoint`）：
+
+1. 从 exe 自己的 IAT 固定槽位取 `GetModuleFileNameA`(0x4C70D0) / `FindFirstFileA`(0x4C70E8) / `FindNextFileA`(0x4C7214) / `FindClose`(0x4C70E4) / `LoadLibraryA`(0x4C70D8) / `GetProcAddress`(0x4C70D4)；
+2. `LoadLibraryA("gdi32.dll")` + `GetProcAddress("AddFontResourceExA")`（exe 未导入它）；
+3. 扫 `<exe目录>\font\*.ttf`，逐个 `AddFontResourceExA(path, FR_PRIVATE, 0)`；
+4. 尾跳原生入口（`mov eax,0x4AA19E; jmp eax`），由它做 CRT 初始化。
+
+因为入口早于 CRT 与引擎任何初始化，**字体在引擎建字体表之前必定就绪**，不需要任何延时或重复注册。
+
+新节的三个硬性要求（踩过坑，见 `lessons-learned.md`）：
+
+- **必须 `MEM_WRITE`**：static 缓冲（`g_dir`/`path`/`g_line`）在 `.bss`，运行时要写；只读页写入 = `0xC0000005`。
+- **必须覆盖 `.bss` 的地址范围**：`.bss` 是 NOBITS，不计入载荷就会让变量落到映像外（实测漏掉 2880 字节）。
+- `SizeOfImage` 要容纳到 `.bss` 末尾。
+
+### 5.4 标题栏
 
 标题串固定在 `data/code/start.ps3`（`data/update/` 正是它自己挂上去的，所以放进 `data/update/` 的 `start.ps3` 永远不会被读到），内容形如 `Aoi Tori[ver.1.03] R18` + SJIS 全角空格 `81 40` + `- 章节名 -`。GBK 模式下 `81 40` 解成「号」，历史截图里的 `R18号` 即由此而来。
-钩子做两件事：前缀换成 GBK 的「青鸟【简体中文】」，`81 40` 换成 GBK 全角空格 `A1 A1`（等长，不动其他字节）。
+
+三处改动：
+
+- `sub_475920@0x476BB5` 与 `sub_48A1F0@0x48A21D` 用 `lea r32,[reg+120h]` 取标题前缀，改成 `mov r32,<新节 GBK 串>` + `nop`（6 字节等长）——两处，各对应一个标题来源。
+- `0x4D1DB4` 的 `81 40` 换成 GBK 全角空格 `A1 A1`（等长）。
 
 ## 6. 汉化素材：CN_patch 已是完整中文脚本
 
@@ -128,17 +194,16 @@ image base `0x400000`（PE32，`cmvs32[ver.3.80]`，`ps3[ver.1.00]`）。
 
 ```
 <游戏目录>/
-  mog3x32.dll              原生音频库 + 追加的引导节（唯一被改动的官方文件）
-  cnpatch/cnpatch.dll      补丁本体（语义明确，与引擎无关）
-  cnpatch/font/*.ttf       随包字体（思源黑体 Medium/Bold；玩家可自行增减，只注册 .ttf）
+  cmvs32.exe               原生 exe + 追加的 .cnpt 节 + 59 处静态补丁（唯一被改动的官方文件）
+  font/*.ttf               随包字体（思源黑体 Medium/Bold；玩家可自行增减，只注册 .ttf）
   data/update/*.ps3        中文脚本 84 份（引擎脚本路径表槽 0；start.ps3 排除，见 §5）
-  data/image/update/*.pb3  界面图 38 份（引擎图片表槽 0，PB3B type 1）
+  data/image/update/*.pb3  界面图 52 份（引擎图片表槽 0，PB3B type 1）
 ```
 
 交付体积大头是界面贴图（当前全字面编码；接 LZSS 后可显著压缩）。实际数值随素材与编码策略变化，不在此记录。
 
-**版本闸门**：9 处引导字节必须全部命中才启用其余改动；任一不中 → `cnpatch.log` 记
-`lead-byte applied N/9 -> DISABLED`，字体注册与 charset 钩子一并跳过，游戏按原版行为运行。
+**版本闸门**：`script/build_exe.py` 先比对原 exe 的整文件 SHA-256，不符就拒绝产出并提示重新适配；随后 59 处补丁点逐点校验期望字节，任一不符则整体中止。两者都通过才会写出 exe。
+另有一个不依赖 IDA 函数识别的全段扫描（`script/scan_patches.py --check`），自动核对补丁表有没有漏改的点。
 
 ## 8. text 段结构与文本编辑约束
 
@@ -174,27 +239,29 @@ image base `0x400000`（PE32，`cmvs32[ver.3.80]`，`ps3[ver.1.00]`）。
   （`offset = w >> 5` ≤ 2047、`length = (w & 31) + 3`），预期可回到接近原图体积。
 - **13 张图片未定位**：需解析 `*.cpz`（CPZ7，密钥来自 `start.ps3` 的 `0x2268`–`0x226e` 参数）或与 `data/image/*` 已有文件名匹配。
 - **`message_log2.pb3` 跳过**：汉化组裸图 1536×1024，游戏原图 1536×2048（疑似两页竖排），直接替换会错位。
-- **`intcode.ps3` 不汉化**：汉化组的 85 份脚本 = 除它之外全部；它是纯 ASCII 的内部调试标签，无乱码可修（见 `lessons-learned.md` §12）。
+- **`intcode.ps3` 不汉化**：汉化组的 85 份脚本 = 除它之外全部；它是纯 ASCII 的内部调试标签，无乱码可修（见 `lessons-learned.md` §10）。
 - **全流程抽验**：逐章进度、存读档/回想/鉴赏、各结局分支，目前只抽验了标题画面与开场剧情。
 - **`config02_chip.pb3` 素材缺口已补**：汉化组图集里 `自动读取` 与 `文字渐隐` 之间为空（原版为 `Next Voice`）。
   该格已人工补图，源文件与生成参数见 `resource/ui/README.md`。
+- **禁则第 9 组需实机确认**：`0x464A64–0x464A8A` 那 4 处已打进补丁，但所在函数（`0x464850`，IDA 未识别为函数）
+  的具体触发路径尚未实测。已验的是其余 8 组。若某处 `、。」』` 仍落行首，优先怀疑这条路径。
 
 ## 10. 验证记录（实机，Steam 直启）
 
-`cnpatch/cnpatch.log`（当前版本）：
+运行期日志只剩字体注册（debug 构建才写 `aoitori_cn.log`）：
 
 ```
-init	exe=00400000 kernel32=76a50000 gdi32=758a0000
-image	base=00400000 size=00151000
-lead-byte	applied 9/9
-iat	SetWindowTextA ok EnumFontFamiliesExA ok
-iat	CreateFontA hook ok, original=758a5330
-font-default	patched 5/5 -> 思源黑体 (4d0bf8 def, 4e9298, 4d1ad4, 4e9670, 4e97b0)
+init		dir=<游戏目录> gdi32=ok
+font-file	<游戏目录>\font\SourceHanSansCN-Bold.ttf
+font-file	<游戏目录>\font\SourceHanSansCN-Medium.ttf
 font-dir	registered 2 failed 0
-font-enum	charset134 count=119 ours=FOUND
-font	h=-28 w=400 charset 80->86 face=思源黑体
-title	-> 青鸟【简体中文】　- 标题画面 -
 ```
+
+格式：`<标签>\t<内容>`，GBK 编码，追加写；`<游戏目录>` 处为 `GetModuleFileNameA`
+得到的 exe 所在目录（本机实测为 Steam 库路径，此处已替换为占位符）。
+
+能写出这四行证明整条链路成立：入口在 CRT 之前执行 → IAT 槽位取到文件 API →
+`LoadLibraryA+GetProcAddress` 拿到 `AddFontResourceExA`（`gdi32=ok`）→ 扫目录注册 2/2 成功。
 
 实机现象：
 
@@ -208,7 +275,7 @@ title	-> 青鸟【简体中文】　- 标题画面 -
 
 ### 11.1 字体目录（用户可自行扩展）
 
-`cnpatch/font/` 下的 `.ttf` 会被 `FindFirstFileA` 扫到并逐个
+`font/` 下的 `.ttf` 会被 `.cnpt` 节在 PE 入口处用 `FindFirstFileA` 扫到并逐个
 `AddFontResourceEx(path, FR_PRIVATE, 0)` 私有注册（日志 `font-dir registered N failed M`）。
 注册**不需要知道族名** —— 字体一旦注册就出现在游戏设置页的字体列表里，选中动作由玩家完成，
 所以这里不解析 sfnt 的 `name` 表。
@@ -216,7 +283,7 @@ title	-> 青鸟【简体中文】　- 标题画面 -
 **`.otf` 有意不注册**：它的 `fonttype` 是 `2`(DEVICE)，游戏列表只收 `4`(TRUETYPE)，
 注册成功也不会出现在列表里（见 §11）。让 `.otf` 注册成功却不显示，只会误导用户。
 
-玩家把自己的字体丢进 `cnpatch/font/`、重启游戏，就能在「系统设定 → 字体选择」里看到并选用。
+玩家把自己的字体丢进 `font/`、重启游戏，就能在「系统设定 → 字体选择」里看到并选用。
 族名中英文都可以：实测纯 ASCII 族名与缺 `0x804` 记录的中文族名都能被枚举、选中并正常渲染（见 §11）。
 
 ### 11.2 默认字体：改引擎里的默认串，而不是每次启动判断
@@ -231,7 +298,7 @@ push offset aMessageInfo     ; "MESSAGE_INFO"
 call GetPrivateProfileStringA
 ```
 
-补丁在 `DllMain` 里把这 5 处默认串**就地**改成 GBK「思源黑体」（每处先逐字节校验原值，不匹配就一个字不动）：
+`script/build_exe.py` 把这 5 处默认串**就地**改成 GBK「思源黑体」（构建期逐字节校验原值，不匹配即整体中止）：
 
 | 地址 | 内容 | 作用 |
 |---|---|---|
@@ -250,8 +317,7 @@ call GetPrivateProfileStringA
 | 无 `FONT` 项（新装） | `思源黑体` | 默认串生效 |
 | `FONT=MS Gothic`（玩家自己选的） | `MS Gothic` | **原样透传，不劫持** |
 
-所以既不需要读 `GetPrivateProfileStringA` 的钩子，也没有禁用任何字体：玩家选了什么、
-配置里存了什么，引擎用的就是什么（早期版本用读钩子「强制换名」，会把这个选择挡掉，已删除）。
+所以不需要任何配置读取钩子，也没有禁用字体：玩家选了什么、配置里存了什么，引擎用的就是什么。
 
 ### 11.3 字体本身的构造
 
@@ -263,8 +329,8 @@ call GetPrivateProfileStringA
 - 两个 face：Medium(500) + Bold(700)，对应引擎请求的 400 / 600（`cWeight @ 0x4D1AC0 = {0,200,400,600,600}`）；
 - **垂直度量归一到 1em 行框**（见 §11.4）：`usWinAscent/usWinDescent` 与 `hhea`、`sTypo*` 统一取字体自身的 `sTypoAscender/sTypoDescender`（思源黑体 = `880/-120`，合计 = upem）；
 - **清掉 cmap 未引用的字形**：子集化保留的绘图元件（源里 2~3 em 宽的长条）访问不到，却会污染 `hhea.advanceWidthMax` 与 GDI 的 `tmMaxCharWidth`；
-- 产物 `patch/cnpatch/font/SourceHanSansCN-{Medium,Bold}.ttf`（文件名沿用官方命名，后缀跟内容走 = `.ttf`）。
-- 运行期 `AddFontResourceExW(..., FR_PRIVATE, 0)`；DllMain 与工作线程各注册一次，避免时序问题。
+- 产物 `patch/font/SourceHanSansCN-{Medium,Bold}.ttf`（文件名沿用官方命名，后缀跟内容走 = `.ttf`）。
+- 运行期 `AddFontResourceExA(..., FR_PRIVATE, 0)`；在 PE 入口同步执行一次，早于引擎建字体表。
 
 ### 11.4 垂直度量必须是 1em（否则人名被误换行）
 
@@ -301,6 +367,6 @@ call GetPrivateProfileStringA
 | **配置显示名 = `CreateFontA` 用名** | 两者写成不同的串（曾出现"配置返回中文名、`CreateFontA` 换 ASCII 名"）时，GDI 匹配不到字族会退回西文字体，整个文本对象都变豆腐块 |
 | **垂直度量必须是 1em 行框** | 否则 `tmHeight`/`tmAscent`/`tmInternalLeading` 与字号不符，引擎算错行数，人名行被拆行压到正文上（见 §11.4） |
 
-族名用中文只是为了让下拉框里好看，不是硬性要求：实测纯 ASCII 族名（`AOTEST`）与缺 `0x804` 记录的中文族名都能正常枚举、选中、渲染。引擎自己绘制字体名的路径确实会在双字节模式下把 ASCII 名两两配对（`AAAA` → `侬傲…`），但那与「字体能不能被选中」是两条路径，不要混淆（详见 `lessons-learned.md` §4）。
+族名用中文只是为了让下拉框里好看，不是硬性要求：实测纯 ASCII 族名（`AOTEST`）与缺 `0x804` 记录的中文族名都能正常枚举、选中、渲染。引擎自己绘制字体名的路径确实会在双字节模式下把 ASCII 名两两配对（`AAAA` → `侬傲…`），但那与「字体能不能被选中」是两条路径，不要混淆（详见 `lessons-learned.md` §2）。
 
 字重方面：引擎只请求 `400`（正文）与 `600`（粗体），见 `.rdata` `0x4D1AC0` 的 `cWeight = {0,200,400,600,600}`。所以随包字体出 **Medium(500) + Bold(700)** 两个 face，让 GDI 分别就近命中，避免合成加粗发毛。
