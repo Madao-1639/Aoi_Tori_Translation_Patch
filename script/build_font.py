@@ -14,7 +14,7 @@ Medium(500) 与 Bold(700)，GDI 会把 400→Medium、600→Bold 自动选好，
 用法：
   python script/build_font.py \
       --medium <SourceHanSansCN-Medium.otf> --bold <SourceHanSansCN-Bold.otf>
-产物：patch/cnpatch/font/SourceHanSansCN-Medium.ttf、-Bold.ttf
+产物：patch/font/SourceHanSansCN-Medium.ttf、-Bold.ttf
 """
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ def main() -> int:
     parser.add_argument("--medium", required=True)
     parser.add_argument("--bold", required=True)
     parser.add_argument("--scripts", default=os.path.join(ROOT, "resource", "patch", "scripts"))
-    parser.add_argument("--out-dir", default=os.path.join(ROOT, "patch", "cnpatch"))
+    parser.add_argument("--out-dir", default=os.path.join(ROOT, "patch", "font"))
     args = parser.parse_args()
 
     chars, scripts, undecodable = used_characters(args.scripts)
@@ -300,10 +300,9 @@ def main() -> int:
             print("   ……共 %d 个" % len(undecodable))
         return 1
     os.makedirs(args.out_dir, exist_ok=True)
-    os.makedirs(os.path.join(args.out_dir, "font"), exist_ok=True)
 
-    build(args.medium, os.path.join(args.out_dir, "font", "SourceHanSansCN-Medium.ttf"), "Regular", codepoints)
-    build(args.bold, os.path.join(args.out_dir, "font", "SourceHanSansCN-Bold.ttf"), "Bold", codepoints)
+    build(args.medium, os.path.join(args.out_dir, "SourceHanSansCN-Medium.ttf"), "Regular", codepoints)
+    build(args.bold, os.path.join(args.out_dir, "SourceHanSansCN-Bold.ttf"), "Bold", codepoints)
     return 0
 
 

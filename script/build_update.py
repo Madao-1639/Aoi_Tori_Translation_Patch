@@ -68,6 +68,7 @@ def main() -> int:
     parser.add_argument("--build", default=os.path.join(ROOT, "patch"))
     parser.add_argument("--out-dir", default=os.path.join(ROOT, "releases"))
     parser.add_argument("--dry-run", action="store_true")
+
     args = parser.parse_args()
 
     base_dir = args.baseline or os.path.join(args.build, "meta", "v%s" % args.baseline_version)
@@ -138,7 +139,7 @@ def main() -> int:
 
 def _notes(version, base_version, payload):
     scripts = [k for k in payload if k.startswith("data/update/")]
-    fonts = [k for k in payload if k.startswith("cnpatch/font/")]
+    fonts = [k for k in payload if k.startswith("font/")]
     others = [k for k in payload if k not in scripts and k not in fonts]
     lines = [
         "Aoi Tori 简体中文补丁 v%s —— 相对 v%s 的最小升级包" % (version, base_version),
@@ -166,7 +167,7 @@ def _notes(version, base_version, payload):
         "",
         "## 卸载 / 回退",
         "",
-        "与完整包一致：删除 cnpatch/ 与 data/update/、data/image/update/ 下本补丁的文件，",
+        "与完整包一致：删除 font/ 与 data/update/、data/image/update/ 下本补丁的文件，",
         "再在 Steam 里验证游戏完整性即可恢复原状。",
         "",
     ]

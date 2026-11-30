@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(ROOT, "tool"))
 
 import ps3  # noqa: E402
 
-FONT_DIR = os.path.join(ROOT, "patch", "cnpatch", "font")
+FONT_DIR = os.path.join(ROOT, "patch", "font")
 SCRIPTS = os.path.join(ROOT, "resource", "patch", "scripts")
 FACE = "思源黑体".encode("gbk")
 FR_PRIVATE = 0x10

@@ -3,10 +3,15 @@
 Inputs:
   resource/patch/scripts/*.ps3       中文脚本（script/extract_patch.py 产物）
   resource/patch/pictures_pb3/*.pb3  界面图（script/build_images.py 的 PB3B 产物）
-  patch/cnpatch/font/*.ttf           随包字体（script/build_font.py 产物，可放多个）
-  patch/mog3x32.dll                  原生音频库 + 引导节（dll/build_loader.sh 产物）
+  patch/font/*.ttf                   随包字体（script/build_font.py 产物，可放多个）
+  patch/cmvs32.exe                   原生 exe + .cnpt 节 + 全量静态补丁
+                                     （exe/build.sh + script/build_exe.py 产物）
 
-Output: patch/data/update/*.ps3、patch/data/image/update/*.pb3、清单 patch/manifest.json
+Output: patch/data/update/*.ps3、patch/data/image/update/*.pb3、
+        patch/font/*.ttf、清单 patch/manifest.json
+
+字体放 patch/font/：引擎不扫字体目录，扫描与私有注册由 .cnpt 节在入口执行，
+所以目录名由我们决定。
 """
 from __future__ import annotations
 
@@ -68,15 +73,23 @@ def main():
     pictures = collect(args.pictures, ".pb3", os.path.join(args.out, "data", "image", "update"),
                        args.out, magic=b"PB3B")
 
+    # 补丁本体：被改写的 exe。它是唯一被修改的原生文件，必须进清单，
+    # 否则升级包算不出差异（按路径比对）。
     extra = []
-    for path in ("mog3x32.dll", "cnpatch/cnpatch.dll"):
-        full = os.path.join(args.out, path)
-        if os.path.isfile(full):
-            extra.append({"path": path.replace(os.sep, "/"), "bytes": os.path.getsize(full),
-                          "sha256": sha256_file(full)})
-    font_dir = os.path.join(args.out, "cnpatch", "font")   # 目录里可能有多个用户字体
+    exe_path = os.path.join(args.out, "cmvs32.exe")
+    if os.path.isfile(exe_path):
+        extra.append({"path": "cmvs32.exe", "bytes": os.path.getsize(exe_path),
+                      "sha256": sha256_file(exe_path)})
+    else:
+        print("警告：patch/cmvs32.exe 不存在，产出物里没有补丁本体。\n"
+              "      先跑 exe/build.sh + script/build_exe.py。", file=sys.stderr)
+
+    # 随包字体：目录里可能有多个（含玩家自定义）。只收 .ttf —— .otf 不进游戏字体列表。
+    font_dir = os.path.join(args.out, "font")
     if os.path.isdir(font_dir):
         for name in sorted(os.listdir(font_dir)):
+            if not name.lower().endswith(".ttf"):
+                continue
             full = os.path.join(font_dir, name)
             extra.append({"path": os.path.relpath(full, args.out).replace(os.sep, "/"),
                           "bytes": os.path.getsize(full), "sha256": sha256_file(full)})
