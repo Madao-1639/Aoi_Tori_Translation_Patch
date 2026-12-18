@@ -4,7 +4,7 @@
   1. PE 可被 pefile 完整解析；节数 +1，新节名为 .cnpt
   2. 入口落在 .cnpt 内、且等于构建时记录的偏移
   3. 所有导入（14 个 DLL / 271 个符号）与原生一致，导出/资源目录不变
-  4. 59 处补丁点在产物里等于目标字节；其余字节除节表空槽与头部字段外与原生完全一致
+  4. 全部补丁点（代码改写 + .rdata 字面量）在产物里等于目标字节；其余字节除节表空槽与头部字段外与原生完全一致
   5. 证书目录已清空；CheckSum 与重算值一致
   6. .cnpt 里能定位到 GBK 标题串，且两处 lea->mov 的立即数指向它
   7. 追加的节不覆盖任何原生节的原始数据
@@ -146,7 +146,7 @@ def main() -> int:
         if actual != replace:
             mismatch.append("0x%06X %s != %s（%s）"
                             % (address, actual.hex(" "), replace.hex(" "), note))
-    check(not mismatch, "59 处补丁点在产物里等于目标字节")
+    check(not mismatch, "%d 处补丁点在产物里等于目标字节" % len(patches))
     for item in mismatch[:12]:
         notes.append("     " + item)
 
@@ -202,6 +202,20 @@ def main() -> int:
         check(bss_start + args.bss_size <= image_end,
               ".bss 末端 0x%X 在 SizeOfImage 末 0x%X 之内"
               % (bss_start + args.bss_size, image_end))
+
+    # 10) 字面量回读：GBK 串按 NUL 切出来解码必须等于译文，尾部填充必须全零
+    literal_bad = []
+    for address, _sjis, gbk, note in module.STRING_GBK:
+        expect = gbk.encode("gbk") + b"\x00"
+        offset = module.rva_to_offset(original, address - module.IMAGE_BASE)
+        blob = patched[offset:offset + len(expect)]
+        if blob != expect:
+            literal_bad.append("0x%06X %s != %s（%s）"
+                               % (address, blob.hex(" "), expect.hex(" "), note))
+    check(not literal_bad,
+          "%d 条 GBK 字面量回读解码一致（NUL 结尾、GBK 可逆）" % len(module.STRING_GBK))
+    for item in literal_bad[:12]:
+        notes.append("     " + item)
 
     print("\n".join(notes))
     if failures:

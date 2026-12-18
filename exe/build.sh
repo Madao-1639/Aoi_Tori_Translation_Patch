@@ -86,8 +86,13 @@ print("0x%x" % (image_base + 0x1000 + int(hits[0][0], 16)))
 PY
 )
 echo "== entry VA $entry_va"
-"$ld" -m i386pe --image-base "$image_base" --section-alignment 0x1000 \
+"$ld" -m i386pe --disable-reloc-section \
+      --image-base "$image_base" --section-alignment 0x1000 \
       -e "$entry_va" -o "$work/exe_section.raw" "$work/exe_section.o"
+#    `--disable-reloc-section` 是硬要求：binutils 2.4x 起 ld 默认给 PE 产物补一个
+#    空的 `.reloc` 节（外加 `.idata`），而 payload_build.py 一旦看到 `.reloc` 就硬失败
+#    （新节不处理重定位表）。本项目源码用 `-fno-pic` 保证无 dir32 绝对重定位，
+#    所以关掉这个自动生成的节是安全的、也是唯一正确的做法。
 
 # 5) 按真实 RVA 排布成载荷（.text @ +0，.rdata @ +0x1000）
 python "$root/script/payload_build.py" "$work/exe_section.raw" "$work/exe_payload.bin"
